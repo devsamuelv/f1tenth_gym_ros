@@ -123,8 +123,20 @@ def _launch_setup(context, *args, **kwargs):
         executable='foxglove_bridge',
         name='foxglove_bridge',
         parameters=[{'port': foxglove_port}],
-        output='screen',
+        output='screen')
+
+    ros_gz_image_bridge = Node(
+      package="ros_gz_image",
+      executable="image_bridge",
+      arguments=["/camera/image_raw"]
     )
+    rviz_node = Node(
+        package='rviz2',
+        executable='rviz2',
+        name='rviz',
+        arguments=['-d', os.path.join(get_package_share_directory('f1tenth_gym_ros'), 'launch', 'gym_bridge.rviz')]
+    )
+
     foxglove_open = ExecuteProcess(
         cmd=['xdg-open', foxglove_open_url],
         condition=IfCondition(open_foxglove),
@@ -255,6 +267,8 @@ def _launch_setup(context, *args, **kwargs):
         foxglove_ws_log,
         foxglove_target_log,
         foxglove_layout_log,
+        ros_gz_image_bridge,
+        rviz_node,
     ]
 
 
