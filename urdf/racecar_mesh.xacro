@@ -9,7 +9,9 @@
   next regeneration: the wheel-spin structure (back_*_hinge links + continuous
   wheel joints, animated by the gym bridge), and the frame convention (meshes
   placed about the rear axle, no lr shift) plus the gym hitbox as base_link's
-  <collision> box. Avoid "colon + space" anywhere
+  <collision> box. A third hand edit, the Gazebo block at the end of the file
+  (camera frames and the gz camera/lidar sensors), must be kept as well. Avoid
+  "colon + space" anywhere
   in this file; unless robot_description is wrapped in ParameterValue, launch
   yaml-parses the URDF string and a colon turns it into a mapping.
 
@@ -27,6 +29,42 @@
   <!-- One of f1tenth, f1fifth, fullscale. The USD is an F1TENTH car, so the other
        platforms reuse it scaled by the ratio of wheelbases. -->
   <xacro:arg name="vehicle" default="f1tenth"/>
+
+  <!-- Gazebo (launch with gazebo:=true). The gym still does all the physics: the
+       car is a static model that the bridge teleports to the gym pose, and these
+       sensors render against the walls extruded from the map. Every value comes
+       from the gz_* / scan_* / lidar_* parameters in config/sim.yaml, which the
+       launch file passes in; the defaults here only matter for running xacro by hand. -->
+  <xacro:arg name="gazebo" default="false"/>
+  <!-- Front camera. Its links are in the URDF whenever it is on, so TF has the
+       camera frames even when nothing renders them. -->
+  <xacro:arg name="camera" default="false"/>
+  <!-- At f1tenth size; scaled with the vehicle like the meshes. -->
+  <xacro:arg name="camera_x" default="0.32"/>
+  <xacro:arg name="camera_y" default="0.0"/>
+  <xacro:arg name="camera_z" default="0.13"/>
+  <xacro:arg name="camera_width" default="640"/>
+  <xacro:arg name="camera_height" default="360"/>
+  <xacro:arg name="camera_hfov" default="1.089"/>
+  <xacro:arg name="camera_rate" default="30"/>
+  <xacro:arg name="camera_topic" default="camera"/>
+  <!-- gpu_lidar standing in for the gym's 2D scan: same mount (x, y, yaw from
+       lidar_base_link_to_lidar_tf), beams, field of view, ranges and noise. It
+       sits lidar_z above the ground (f1tenth size, scaled with the vehicle), at
+       the top of the lidar mesh, so it scans over the car's own body. -->
+  <xacro:arg name="gz_lidar" default="false"/>
+  <xacro:arg name="lidar_x" default="0.275"/>
+  <xacro:arg name="lidar_y" default="0.0"/>
+  <xacro:arg name="lidar_yaw" default="0.0"/>
+  <xacro:arg name="lidar_z" default="0.14"/>
+  <xacro:arg name="lidar_samples" default="1080"/>
+  <xacro:arg name="lidar_angle_min" default="-2.35619"/>
+  <xacro:arg name="lidar_angle_max" default="2.35619"/>
+  <xacro:arg name="lidar_range_min" default="0.05"/>
+  <xacro:arg name="lidar_range_max" default="30.0"/>
+  <xacro:arg name="lidar_noise_std" default="0.01"/>
+  <xacro:arg name="lidar_rate" default="40"/>
+  <xacro:arg name="lidar_topic" default="scan"/>
 
   <xacro:property name="car_name" value="$(arg car_name)"/>
   <xacro:property name="vehicle" value="$(arg vehicle)"/>
@@ -69,6 +107,18 @@
   <xacro:property name="align_rl" value="${align_rl_deg[0]*d2r} ${align_rl_deg[1]*d2r} ${align_rl_deg[2]*d2r}"/>
   <xacro:property name="align_rr" value="${align_rr_deg[0]*d2r} ${align_rr_deg[1]*d2r} ${align_rr_deg[2]*d2r}"/>
 
+  <!-- URDF links without an <inertial> are dropped when Gazebo converts the
+       URDF to SDF, so with gazebo on every link that survives joint lumping gets
+       a nominal one. The model is static, so the numbers are never used. -->
+  <xacro:macro name="gz_inertial">
+    <xacro:if value="$(arg gazebo)">
+      <inertial>
+        <mass value="0.1"/>
+        <inertia ixx="1e-4" ixy="0" ixz="0" iyy="1e-4" iyz="0" izz="1e-4"/>
+      </inertial>
+    </xacro:if>
+  </xacro:macro>
+
   <material name="${car_name}_accent">
     <color rgba="$(arg accent_color)"/>
   </material>
@@ -87,6 +137,7 @@
        (RViz "Collision Enabled", Foxglove URDF display mode "Collision") to see
        the footprint a wall contact is judged against. -->
   <link name="${car_name}/base_link">
+    <xacro:gz_inertial/>
     <visual>
       <geometry>
         <mesh filename="${mesh_dir}/roboracer_chassis.glb" scale="${s} ${s} ${s}"/>
@@ -137,6 +188,7 @@
   </joint>
 
   <link name="${car_name}/back_left_wheel">
+    <xacro:gz_inertial/>
     <visual>
       <origin rpy="${align_rl}"/>
       <geometry>
@@ -160,6 +212,7 @@
   </joint>
 
   <link name="${car_name}/back_right_wheel">
+    <xacro:gz_inertial/>
     <visual>
       <origin rpy="${align_rr}"/>
       <geometry>
@@ -185,6 +238,7 @@
   </joint>
 
   <link name="${car_name}/front_left_wheel">
+    <xacro:gz_inertial/>
     <visual>
       <origin rpy="${align_fl}"/>
       <geometry>
@@ -208,6 +262,7 @@
   </joint>
 
   <link name="${car_name}/front_right_wheel">
+    <xacro:gz_inertial/>
     <visual>
       <origin rpy="${align_fr}"/>
       <geometry>
@@ -215,5 +270,116 @@
       </geometry>
     </visual>
   </link>
+
+  <!-- ================================ GAZEBO ================================
+       Hand edit, see the header. camera_link follows the ROS body convention
+       (x forward, y left, z up), camera_optical is the frame the image is in
+       (z forward, x right, y down). -->
+  <xacro:if value="$(arg camera)">
+    <material name="${car_name}_camera">
+      <color rgba="0.1 0.1 0.1 1.0"/>
+    </material>
+
+    <joint name="base_to_camera" type="fixed">
+      <parent link="${car_name}/base_link"/>
+      <child link="${car_name}/camera_link"/>
+      <origin xyz="${s * $(arg camera_x)} ${s * $(arg camera_y)} ${s * $(arg camera_z)}"/>
+    </joint>
+
+    <link name="${car_name}/camera_link">
+      <visual>
+        <origin xyz="${s * -0.01} 0 0"/>
+        <geometry>
+          <box size="${s * 0.02} ${s * 0.04} ${s * 0.025}"/>
+        </geometry>
+        <material name="${car_name}_camera"/>
+      </visual>
+    </link>
+
+    <joint name="camera_to_optical" type="fixed">
+      <parent link="${car_name}/camera_link"/>
+      <child link="${car_name}/camera_optical"/>
+      <origin rpy="${-pi / 2} 0 ${-pi / 2}"/>
+    </joint>
+
+    <link name="${car_name}/camera_optical"/>
+  </xacro:if>
+
+  <xacro:if value="$(arg gazebo)">
+    <!-- Teleported by the bridge every step, never simulated. -->
+    <gazebo>
+      <static>true</static>
+    </gazebo>
+
+    <xacro:if value="$(arg camera)">
+      <!-- On camera_link, so the sensor looks along its +x. Fixed joints are
+           merged away when the URDF becomes SDF; the sensor keeps its place. -->
+      <gazebo reference="${car_name}/camera_link">
+        <sensor name="camera" type="camera">
+          <always_on>true</always_on>
+          <update_rate>$(arg camera_rate)</update_rate>
+          <visualize>false</visualize>
+          <topic>$(arg camera_topic)/image_raw</topic>
+          <gz_frame_id>${car_name}/camera_optical</gz_frame_id>
+          <camera>
+            <camera_info_topic>$(arg camera_topic)/camera_info</camera_info_topic>
+            <horizontal_fov>$(arg camera_hfov)</horizontal_fov>
+            <image>
+              <format>R8G8B8</format>
+              <width>$(arg camera_width)</width>
+              <height>$(arg camera_height)</height>
+            </image>
+            <clip>
+              <near>0.02</near>
+              <far>100.0</far>
+            </clip>
+          </camera>
+        </sensor>
+      </gazebo>
+    </xacro:if>
+
+    <xacro:if value="$(arg gz_lidar)">
+      <!-- Published in <car>/laser, the frame the bridge already broadcasts for
+           the gym's scan (same x, y, yaw; that frame is on the ground, the
+           sensor is lidar_z above it, which a 2D scan does not care about). -->
+      <gazebo reference="${car_name}/base_link">
+        <sensor name="lidar" type="gpu_lidar">
+          <pose>$(arg lidar_x) $(arg lidar_y) ${s * $(arg lidar_z)} 0 0 $(arg lidar_yaw)</pose>
+          <always_on>true</always_on>
+          <update_rate>$(arg lidar_rate)</update_rate>
+          <visualize>false</visualize>
+          <topic>$(arg lidar_topic)</topic>
+          <gz_frame_id>${car_name}/laser</gz_frame_id>
+          <lidar>
+            <scan>
+              <horizontal>
+                <samples>$(arg lidar_samples)</samples>
+                <resolution>1</resolution>
+                <min_angle>$(arg lidar_angle_min)</min_angle>
+                <max_angle>$(arg lidar_angle_max)</max_angle>
+              </horizontal>
+              <vertical>
+                <samples>1</samples>
+                <resolution>1</resolution>
+                <min_angle>0</min_angle>
+                <max_angle>0</max_angle>
+              </vertical>
+            </scan>
+            <range>
+              <min>$(arg lidar_range_min)</min>
+              <max>$(arg lidar_range_max)</max>
+              <resolution>0.01</resolution>
+            </range>
+            <noise>
+              <type>gaussian</type>
+              <mean>0.0</mean>
+              <stddev>$(arg lidar_noise_std)</stddev>
+            </noise>
+          </lidar>
+        </sensor>
+      </gazebo>
+    </xacro:if>
+  </xacro:if>
+  <!-- =========================================================================== -->
 
 </robot>

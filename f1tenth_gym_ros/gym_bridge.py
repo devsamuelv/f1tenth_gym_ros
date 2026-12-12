@@ -50,6 +50,7 @@ from geometry_msgs.msg import Transform
 from geometry_msgs.msg import Quaternion
 from ackermann_msgs.msg import AckermannDriveStamped
 from tf2_ros import TransformBroadcaster
+from rclpy.duration import Duration
 from ament_index_python.packages import get_package_share_directory
 
 import numpy as np
@@ -289,6 +290,13 @@ class GymBridge(Node):
         # Flag to know whether to publish the sim time or not
         # Has to be different than use_sim_time so we can still use real time to trigger timer callbacks
         self.declare_parameter('use_sim_time_bridge', False)
+        # Gazebo: the launch file starts gz sim and spawns one static model per car,
+        # named after the car's namespace; the bridge teleports them to the gym poses.
+        # With gz_lidar the ego scan comes from Gazebo, so the bridge stops publishing its own.
+        self.declare_parameter('gz_enabled', False)
+        self.declare_parameter('gz_world_name', 'f1tenth')
+        self.declare_parameter('gz_pose_rate', 100.0)
+        self.declare_parameter('gz_lidar', False)
 
         # check num_agents
         num_agents = self.get_parameter('num_agents').value
@@ -514,6 +522,15 @@ class GymBridge(Node):
             opp.lap_time_pub = self.create_publisher(
                 Float32, opp.namespace + '/lap_time', 10)
 
+        self.gz_enabled = self.get_parameter('gz_enabled').value
+        self.publish_ego_scan = not (self.gz_enabled and self.get_parameter('gz_lidar').value)
+        if self.gz_enabled:
+            if self.get_parameter('use_sim_time_bridge').value:
+                raise ValueError(
+                    'use_sim_time and gz_enabled cannot both be on: with Gazebo the '
+                    'bridge runs on Gazebo\'s /clock instead of publishing its own.')
+            self._setup_gazebo()
+
         if self.get_parameter('use_sim_time_bridge').value:
             self.get_logger().info('Using simulation time. Will publish /clock topic. Drive and odom will be as fast as possible.')
             self.clock_pub = self.create_publisher(Clock, '/clock', 10)
@@ -706,8 +723,9 @@ class GymBridge(Node):
             ts.nanosec = int((sim_time % 1.0) * 1e9)
 
         # pub scans
-        self.ego_scan = [float(x) for x in self.ego_scan]
-        self.ego_scan_pub.publish(self._make_scan_msg(ts, self.ego_namespace, self.ego_scan))
+        if self.publish_ego_scan:
+            self.ego_scan = [float(x) for x in self.ego_scan]
+            self.ego_scan_pub.publish(self._make_scan_msg(ts, self.ego_namespace, self.ego_scan))
         for opp in self.opps:
             opp.scan = [float(x) for x in opp.scan]
             opp.scan_pub.publish(self._make_scan_msg(ts, opp.namespace, opp.scan))
@@ -744,6 +762,56 @@ class GymBridge(Node):
         self._publish_transforms(ts)
         self._publish_laser_transforms(ts)
         self._publish_wheel_transforms(ts)
+
+        if self.gz_enabled:
+            self._push_gazebo_poses()
+
+    def _setup_gazebo(self):
+        """Client for Gazebo's set_pose service, bridged to ROS by the launch file."""
+        # Imported here so the bridge still runs without ros_gz installed.
+        from ros_gz_interfaces.msg import Entity
+        from ros_gz_interfaces.srv import SetEntityPose
+        self._gz_entity_model = Entity.MODEL
+        self._gz_set_pose_type = SetEntityPose
+        world = self.get_parameter('gz_world_name').value
+        self.gz_set_pose_client = self.create_client(
+            SetEntityPose, f'/world/{world}/set_pose')
+        pose_rate = self.get_parameter('gz_pose_rate').value
+        if pose_rate <= 0.0:
+            raise ValueError('gz_pose_rate must be positive.')
+        # Measured on the node clock, which is Gazebo's /clock in this mode.
+        self.gz_pose_period = Duration(seconds=1.0 / pose_rate)
+        self.gz_last_push = None
+        # One request in flight per car at most: if Gazebo falls behind, the
+        # next push carries the newest pose instead of queueing stale ones.
+        self.gz_pending = {}
+        self.get_logger().info(
+            f'Gazebo enabled: teleporting the car models in world "{world}" at '
+            f'{pose_rate:g} Hz' + ('' if self.publish_ego_scan else
+                                   '; the ego scan comes from the Gazebo lidar'))
+
+    def _push_gazebo_poses(self):
+        now = self.get_clock().now()
+        if self.gz_last_push is not None and now - self.gz_last_push < self.gz_pose_period:
+            return
+        if not self.gz_set_pose_client.service_is_ready():
+            return  # gz sim and the service bridge are still starting
+        self.gz_last_push = now
+        for namespace, pose in [(self.ego_namespace, self.ego_pose)] + [
+            (opp.namespace, opp.pose) for opp in self.opps
+        ]:
+            pending = self.gz_pending.get(namespace)
+            if pending is not None and not pending.done():
+                continue
+            x, y, yaw = self._cog_to_base_link(pose)
+            request = self._gz_set_pose_type.Request()
+            request.entity.name = namespace
+            request.entity.type = self._gz_entity_model
+            request.pose.position.x = float(x)
+            request.pose.position.y = float(y)
+            request.pose.orientation.z = math.sin(yaw / 2.0)
+            request.pose.orientation.w = math.cos(yaw / 2.0)
+            self.gz_pending[namespace] = self.gz_set_pose_client.call_async(request)
 
     def _make_scan_msg(self, ts, namespace, ranges):
         scan = LaserScan()

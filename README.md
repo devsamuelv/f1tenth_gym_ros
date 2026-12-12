@@ -155,8 +155,22 @@ ros2 launch f1tenth_gym_ros gym_bridge_launch.py config:=my_sim.yaml
 ros2 launch f1tenth_gym_ros gym_bridge_launch.py open_foxglove:=false
 ros2 launch f1tenth_gym_ros gym_bridge_launch.py foxglove_target:=studio
 ```
+- RViz opens with `config/rviz/gym_bridge.rviz`; skip it with `open_rviz:=false` (for example in a container without a display).
 
 After changing the configuration, run `colcon build` again in the workspace to make sure the changes are reflected (in the container, the repo is mounted at `/sim_ws/src/f1tenth_gym_ros`, so edits on the host show up inside).
+
+# Gazebo
+The gym can run alongside Gazebo (gz sim Harmonic) to get rendered sensors: a camera, and a gpu_lidar that sees 3D geometry. The gym still does all the physics (car dynamics, collisions, lap counting), so cars handle exactly as without Gazebo. Gazebo only draws the scene: each car is a static model that the bridge teleports to the gym pose `gz_pose_rate` times a second.
+```bash
+ros2 launch f1tenth_gym_ros gym_bridge_launch.py gazebo:=true
+ros2 launch f1tenth_gym_ros gym_bridge_launch.py gazebo:=true gz_gui:=false   # headless, sensors still render
+```
+- **Track**: on every launch the map's occupied cells are extruded into walls `gz_wall_height` tall (a mesh, merged into large faces) on a flat floor, using the map yaml's `occupied_thresh` like map_server. The world goes to `launch/temp/gazebo/f1tenth.sdf` in the installed package. Any map works, including `map_path:=` overrides. To build a world without launching: `ros2 run f1tenth_gym_ros gz_track maps/levine.yaml /tmp/levine_world --wall-height 0.5`.
+- **Cars**: spawned from the same URDF RViz and Foxglove show (`urdf/racecar_mesh.xacro`, meshes included), one model per car named after its namespace. The wheels do not spin or steer in Gazebo.
+- **Lidar** (`gz_lidar: True`): a gpu_lidar on the ego car replaces the gym's ego scan on `/scan`. It uses the same beams, field of view, ranges, noise and mount (`lidar_base_link_to_lidar_tf`) as the gym's lidar, at `gz_lidar_rate`, and publishes in the same `ego_racecar/laser` frame. It sits `gz_lidar_height` above the ground so it scans over the car's own body. Opponents keep the gym's scans.
+- **Camera** (`gz_camera: True`): `/camera/image_raw` (`rgb8`) and `/camera/camera_info`, frame `ego_racecar/camera_optical`, mounted at `gz_camera_xyz` from `base_link`. RViz shows it in its Camera panel. In Foxglove, add an Image panel on `/camera/image_raw`.
+- **Time**: with Gazebo, every node (the bridge included) runs on Gazebo's `/clock`, so scans, images, odometry and `tf` share one timeline. While Gazebo keeps real time this changes nothing. If it falls behind (a slow GPU, big camera images), the gym slows down with it instead of drifting away from the sensors. `use_sim_time: True` (the bridge's own as-fast-as-possible clock) cannot be combined with Gazebo.
+- Rendering needs a GPU-capable OpenGL. Natively this just works. The Docker image is CPU-only, so there Gazebo falls back to software rendering, which works but is slow; lower `gz_camera_width`/`gz_camera_height`/`gz_camera_rate` or run headless.
 
 # Topics published by the simulation
 
@@ -171,6 +185,8 @@ In **single** agent:
 `/ego_racecar/lap_count`: `std_msgs/Int32`, completed laps. `/ego_racecar/lap_time`: `std_msgs/Float32`, the last completed lap's time in seconds. Laps are only counted on maps that have a centerline (`maps/Spielberg` and the `maps/levine*` maps do; `blank` does not, so both stay 0 there). The spawn-to-finish-line stretch is an out lap: the first crossing starts the clock, so lap 1 and every lap time are full circuits. The bridge also logs each completed lap with its time.
 
 `/map`: The map of the environment
+
+`/camera/image_raw`, `/camera/camera_info`: The ego camera, only with Gazebo (see above). With Gazebo and `gz_lidar`, `/scan` comes from the Gazebo lidar instead of the gym.
 
 A `tf` tree is also maintained.
 

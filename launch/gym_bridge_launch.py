@@ -20,12 +20,14 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import math
 import os
 import pathlib
 import yaml
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, ExecuteProcess, LogInfo, OpaqueFunction, SetLaunchConfiguration, Shutdown
+from launch.actions import (AppendEnvironmentVariable, DeclareLaunchArgument, ExecuteProcess, LogInfo,
+                            OpaqueFunction, SetLaunchConfiguration, Shutdown)
 from launch.conditions import IfCondition
 from launch.substitutions import Command, EqualsSubstitution, LaunchConfiguration
 from launch_ros.actions import Node
@@ -36,6 +38,20 @@ from ament_index_python.packages import get_package_share_directory
 # blue and orange boxes were. Same colours the primitive models use.
 EGO_ACCENT_COLOR = '0.3 0.57 1.0 1.0'
 OPP_ACCENT_COLOR = '1.0 0.57 0.1 1.0'
+# Name of the generated Gazebo world; the bridge's set_pose service lives under it.
+GZ_WORLD_NAME = 'f1tenth'
+
+
+def _launch_flag(context, name):
+    """True/False for a boolean launch argument, None when it was left empty."""
+    value = LaunchConfiguration(name).perform(context).strip().lower()
+    if not value:
+        return None
+    if value in ('true', '1', 'yes', 'on'):
+        return True
+    if value in ('false', '0', 'no', 'off'):
+        return False
+    raise RuntimeError(f'{name} must be true or false, got {value!r}.')
 
 
 def _resolve_yaml_path(base_path: pathlib.Path) -> pathlib.Path:
@@ -91,8 +107,24 @@ def _launch_setup(context, *args, **kwargs):
     map_path = LaunchConfiguration('map_path').perform(context).strip()
     if not map_path:
         map_path = config_dict['bridge']['ros__parameters']['map_path']
-    teleop = config_dict['bridge']['ros__parameters']['kb_teleop']
-    use_sim_time = config_dict['bridge']['ros__parameters']['use_sim_time']
+    params = config_dict['bridge']['ros__parameters']
+    teleop = params['kb_teleop']
+    use_sim_time = params['use_sim_time']
+
+    # gazebo:=true/false on the command line wins over gz_enabled in the sim config.
+    gz_enabled = _launch_flag(context, 'gazebo')
+    if gz_enabled is None:
+        gz_enabled = bool(params.get('gz_enabled', False))
+    if gz_enabled and use_sim_time:
+        raise RuntimeError(
+            'use_sim_time and Gazebo cannot both be on: with Gazebo every node runs on '
+            "Gazebo's /clock. Set use_sim_time: False in the sim config.")
+    gz_lidar = gz_enabled and bool(params.get('gz_lidar', True))
+    gz_camera = gz_enabled and bool(params.get('gz_camera', True))
+    # With Gazebo, everything (the bridge included) runs on Gazebo's /clock, so
+    # the gym, the camera and the lidar share one timeline. The bridge's timers
+    # then tick on Gazebo time too, which runs at real time while Gazebo keeps up.
+    nodes_use_sim_time = use_sim_time or gz_enabled
 
     bridge_node = Node(
         package='f1tenth_gym_ros',
@@ -101,8 +133,12 @@ def _launch_setup(context, *args, **kwargs):
         parameters=[config, {
             'num_agents': num_agents,
             'map_path': map_path,
-            'use_sim_time': False,  # Always use real time for the bridge node
+            # Real time for the bridge node, unless it follows Gazebo's clock
+            'use_sim_time': gz_enabled,
             'use_sim_time_bridge': use_sim_time, # Whether to internally use and publish sim time
+            'gz_enabled': gz_enabled,
+            'gz_lidar': gz_lidar,
+            'gz_world_name': GZ_WORLD_NAME,
             }], 
         # Nothing else is useful without the sim, so take the whole launch down
         # with it instead of leaving foxglove_bridge and map_server running.
@@ -122,19 +158,16 @@ def _launch_setup(context, *args, **kwargs):
         package='foxglove_bridge',
         executable='foxglove_bridge',
         name='foxglove_bridge',
-        parameters=[{'port': foxglove_port}],
+        parameters=[{'port': foxglove_port}, {'use_sim_time': nodes_use_sim_time}],
         output='screen')
 
-    ros_gz_image_bridge = Node(
-      package="ros_gz_image",
-      executable="image_bridge",
-      arguments=["/camera/image_raw"]
-    )
     rviz_node = Node(
         package='rviz2',
         executable='rviz2',
         name='rviz',
-        arguments=['-d', os.path.join(get_package_share_directory('f1tenth_gym_ros'), 'launch', 'gym_bridge.rviz')]
+        arguments=['-d', os.path.join(package_share, 'config', 'rviz', 'gym_bridge.rviz')],
+        parameters=[{'use_sim_time': nodes_use_sim_time}],
+        condition=IfCondition(LaunchConfiguration('open_rviz')),
     )
 
     foxglove_open = ExecuteProcess(
@@ -196,25 +229,67 @@ def _launch_setup(context, *args, **kwargs):
                     {'topic': 'map'},
                     {'frame_id': 'map'},
                     {'output': 'screen'},
-                    {'use_sim_time': use_sim_time}],
+                    {'use_sim_time': nodes_use_sim_time}],
     )
     nav_lifecycle_node = Node(
         package='nav2_lifecycle_manager',
         executable='lifecycle_manager',
         name='lifecycle_manager_localization',
         output='screen',
-        parameters=[{'use_sim_time': use_sim_time},
+        parameters=[{'use_sim_time': nodes_use_sim_time},
                     {'autostart': True},
                     {'node_names': ['map_server']}]
     )
 
 
-    vehicle_params = config_dict['bridge']['ros__parameters']['vehicle_params']
+    vehicle_params = params['vehicle_params']
     urdf_dir = os.path.join(package_share, 'urdf')
-    ego_namespace = config_dict['bridge']['ros__parameters'].get('ego_namespace', 'ego_racecar')
-    opp_namespace = config_dict['bridge']['ros__parameters'].get('opp_namespace', 'opp_racecar')
+    ego_namespace = params.get('ego_namespace', 'ego_racecar')
+    opp_namespace = params.get('opp_namespace', 'opp_racecar')
+    camera_topic = params.get('gz_camera_topic', 'camera').strip('/')
+    ego_scan_topic = params.get('ego_scan_topic', 'scan').strip('/')
 
-    def robot_description(car_name, accent_color):
+    def gazebo_xacro_args(ego):
+        """xacro arguments for the Gazebo model and sensors (only the ego car has sensors)."""
+        if not gz_enabled:
+            return []
+        args = [' gazebo:=true']
+        if ego and gz_camera:
+            camera_xyz = params.get('gz_camera_xyz', [0.32, 0.0, 0.13])
+            if len(camera_xyz) != 3:
+                raise RuntimeError('gz_camera_xyz must be [x, y, z].')
+            args += [
+                ' camera:=true',
+                f' camera_x:={camera_xyz[0]} camera_y:={camera_xyz[1]} camera_z:={camera_xyz[2]}',
+                f" camera_width:={int(params.get('gz_camera_width', 640))}",
+                f" camera_height:={int(params.get('gz_camera_height', 360))}",
+                f" camera_hfov:={math.radians(params.get('gz_camera_fov', 62.4))}",
+                f" camera_rate:={params.get('gz_camera_rate', 30.0)}",
+                f' camera_topic:={camera_topic}',
+            ]
+        if ego and gz_lidar:
+            # Same scan the gym would produce: defaults are the bridge's parameter defaults.
+            lidar_tf = params.get('lidar_base_link_to_lidar_tf', [0.275, 0.0, 0.0])
+            if len(lidar_tf) != 3:
+                raise RuntimeError('lidar_base_link_to_lidar_tf must be [x, y, yaw].')
+            args += [
+                ' gz_lidar:=true',
+                f' lidar_x:={lidar_tf[0]} lidar_y:={lidar_tf[1]} lidar_yaw:={lidar_tf[2]}',
+                f" lidar_z:={params.get('gz_lidar_height', 0.14)}",
+                f" lidar_samples:={int(params.get('scan_num_beams', 1080))}",
+                f" lidar_angle_min:={math.radians(params.get('scan_angle_min', -135.0))}",
+                f" lidar_angle_max:={math.radians(params.get('scan_angle_max', 135.0))}",
+                # A gpu_lidar renders its rays, so its minimum range is a near clip
+                # plane, which cannot be 0. 5 cm also clips the lidar's own housing.
+                f" lidar_range_min:={max(float(params.get('scan_range_min', 0.0)), 0.05)}",
+                f" lidar_range_max:={params.get('scan_range_max', 30.0)}",
+                f" lidar_noise_std:={params.get('lidar_noise_std', 0.01)}",
+                f" lidar_rate:={params.get('gz_lidar_rate', 40.0)}",
+                f' lidar_topic:={ego_scan_topic}',
+            ]
+        return args
+
+    def robot_description(car_name, accent_color, ego=False):
         """xacro command line for one car."""
         # Quoted because the accent colour is an rgba string with spaces in it
         # and Command shlex-splits what it is given.
@@ -225,6 +300,7 @@ def _launch_setup(context, *args, **kwargs):
             ' car_name:=', car_name,
             ' accent_color:="', accent_color, '"',
             ' vehicle:=', vehicle_params,
+            *gazebo_xacro_args(ego),
         ]), value_type=str)
 
     ego_robot_publisher = Node(
@@ -233,8 +309,8 @@ def _launch_setup(context, *args, **kwargs):
         name='ego_robot_state_publisher',
         parameters=[
             {'robot_description': robot_description(
-                ego_namespace, EGO_ACCENT_COLOR)},
-            {'use_sim_time': use_sim_time},
+                ego_namespace, EGO_ACCENT_COLOR, ego=True)},
+            {'use_sim_time': nodes_use_sim_time},
         ],
         remappings=[('/robot_description', 'ego_robot_description')]
     )
@@ -250,12 +326,20 @@ def _launch_setup(context, *args, **kwargs):
             parameters=[
                 {'robot_description': robot_description(
                     opp_namespace + suffix, OPP_ACCENT_COLOR)},
-                {'use_sim_time': use_sim_time},
+                {'use_sim_time': nodes_use_sim_time},
             ],
             remappings=[('/robot_description', 'opp_robot_description' + suffix)]
         ))
 
+    gazebo_actions = []
+    if gz_enabled:
+        gazebo_actions = _gazebo_actions(
+            context, params, package_share, temp_dir, map_yaml_path, num_agents,
+            ego_namespace, opp_namespace, camera_topic if gz_camera else None,
+            ego_scan_topic if gz_lidar else None)
+
     return [
+        *gazebo_actions,
         foxglove_bridge_node,
         foxglove_open,
         bridge_node,
@@ -267,9 +351,95 @@ def _launch_setup(context, *args, **kwargs):
         foxglove_ws_log,
         foxglove_target_log,
         foxglove_layout_log,
-        ros_gz_image_bridge,
         rviz_node,
     ]
+
+
+def _gazebo_actions(context, params, package_share, temp_dir, map_yaml_path, num_agents,
+                    ego_namespace, opp_namespace, camera_topic, scan_topic):
+    """gz sim on a world built from the map, one model per car, and the ROS bridges.
+
+    The cars are spawned from the robot_description topics of the
+    robot_state_publishers, so Gazebo shows the same model as RViz/Foxglove.
+    camera_topic / scan_topic are None when that ego sensor is off.
+    """
+    from f1tenth_gym_ros.gz_track import generate_world
+
+    scale = params['scale']
+    wall_height = float(params.get('gz_wall_height', 0.5))
+    gz_gui = _launch_flag(context, 'gz_gui')
+    if gz_gui is None:
+        gz_gui = bool(params.get('gz_gui', True))
+    world_path = generate_world(
+        map_yaml_path, os.path.join(temp_dir, 'gazebo'), scale=scale,
+        wall_height=wall_height, world_name=GZ_WORLD_NAME)
+
+    gz_cmd = ['gz', 'sim', '-r', str(world_path)]
+    if not gz_gui:
+        # Server only; sensors still render, offscreen.
+        gz_cmd[2:2] = ['-s', '--headless-rendering']
+    actions = [
+        # The URDF's package://f1tenth_gym_ros/meshes URIs reach Gazebo as
+        # model://f1tenth_gym_ros/meshes, looked up under these directories.
+        AppendEnvironmentVariable('GZ_SIM_RESOURCE_PATH', os.path.dirname(package_share)),
+        LogInfo(msg=f'\033[34mGazebo world: {world_path}\033[0m'),
+        ExecuteProcess(
+            cmd=gz_cmd,
+            output='screen',
+            # Closing the Gazebo window leaves the sensors without a renderer,
+            # so take the launch down with it, like the gym bridge.
+            on_exit=[Shutdown(reason='gz sim exited')],
+        ),
+    ]
+
+    # One static model per car, named after its namespace (the bridge teleports
+    # them by that name), at its configured start pose so it does not flash at
+    # the origin before the first pose arrives.
+    cars = [(ego_namespace, '/ego_robot_description', ('sx', 'sy', 'stheta'))]
+    for i in range(1, num_agents):
+        suffix = '' if i == 1 else str(i)
+        cars.append((opp_namespace + suffix, '/opp_robot_description' + suffix,
+                     (f'sx{i}', f'sy{i}', f'stheta{i}')))
+    for name, description_topic, pose_keys in cars:
+        x, y, yaw = (float(params.get(key, 0.0)) for key in pose_keys)
+        actions.append(Node(
+            package='ros_gz_sim',
+            executable='create',
+            name='spawn_' + name,
+            arguments=['-world', GZ_WORLD_NAME, '-name', name, '-topic', description_topic,
+                       '-x', str(x), '-y', str(y), '-Y', str(yaw)],
+            output='screen',
+        ))
+
+    # Clock and set_pose always; the ego sensors when they are on. Direction
+    # '[' is Gazebo -> ROS; a service is exposed to ROS clients.
+    bridged = [
+        '/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock',
+        f'/world/{GZ_WORLD_NAME}/set_pose@ros_gz_interfaces/srv/SetEntityPose',
+    ]
+    if scan_topic is not None:
+        bridged.append(f'/{scan_topic}@sensor_msgs/msg/LaserScan[gz.msgs.LaserScan')
+    if camera_topic is not None:
+        bridged.append(f'/{camera_topic}/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo')
+    actions.append(Node(
+        package='ros_gz_bridge',
+        executable='parameter_bridge',
+        name='gz_bridge',
+        arguments=bridged,
+        parameters=[{'use_sim_time': True}],
+        output='screen',
+    ))
+    if camera_topic is not None:
+        # image_bridge also offers the image_transport topics (compressed, ...).
+        actions.append(Node(
+            package='ros_gz_image',
+            executable='image_bridge',
+            name='gz_image_bridge',
+            arguments=[f'/{camera_topic}/image_raw'],
+            parameters=[{'use_sim_time': True}],
+            output='screen',
+        ))
+    return actions
 
 
 def generate_launch_description():
@@ -313,6 +483,28 @@ def generate_launch_description():
             default_value='',
             description='Map to load: an absolute path, a package-relative path like maps/levine, '
                         'or a built-in gym track name like Spielberg. Empty takes it from the sim config.',
+        )
+    )
+    ld.add_action(
+        DeclareLaunchArgument(
+            'gazebo',
+            default_value='',
+            description='true runs Gazebo alongside the gym (walls from the map, car models, '
+                        'gpu_lidar and camera on the ego car). Empty takes gz_enabled from the sim config.',
+        )
+    )
+    ld.add_action(
+        DeclareLaunchArgument(
+            'gz_gui',
+            default_value='',
+            description="false runs Gazebo headless (no 3D window). Empty takes gz_gui from the sim config.",
+        )
+    )
+    ld.add_action(
+        DeclareLaunchArgument(
+            'open_rviz',
+            default_value='true',
+            description='Whether to open RViz.',
         )
     )
     ld.add_action(

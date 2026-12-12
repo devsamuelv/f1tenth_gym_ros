@@ -23,7 +23,11 @@
   <exec_depend>teleop_twist_keyboard</exec_depend>
   <exec_depend>rviz2</exec_depend>
   <exec_depend>foxglove_bridge</exec_depend>
+  <!-- Gazebo (launch with gazebo:=true): gz sim Harmonic and its ROS bridges -->
+  <exec_depend>ros_gz_sim</exec_depend>
+  <exec_depend>ros_gz_bridge</exec_depend>
   <exec_depend>ros_gz_image</exec_depend>
+  <exec_depend>ros_gz_interfaces</exec_depend>
   
   <depend>python3-scipy</depend>
 

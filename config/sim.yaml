@@ -47,6 +47,29 @@ bridge:
     scan_angle_min: -135.0 # -135°
     scan_angle_max: 135.0 # 135°
 
+    # Gazebo (gz sim Harmonic). Can be overridden at launch time with gazebo:=true/false.
+    # The gym still does all the physics; Gazebo renders sensors. The launch file
+    # extrudes the map's occupied cells into walls, spawns every car as a static
+    # model, and the bridge teleports the models to the gym poses. Everything runs
+    # on Gazebo's /clock while it is on, so use_sim_time below must stay False.
+    gz_enabled: False
+    gz_gui: True # Gazebo's own 3D window; False runs the server headless
+    gz_wall_height: 0.5 # m, height the map's walls are extruded to
+    gz_pose_rate: 100.0 # Hz, how often the bridge pushes the gym poses into Gazebo
+    # Ego gpu_lidar. True replaces the gym's ego scan on ego_scan_topic with a Gazebo
+    # scan using the LiDAR/laserscan parameters above (opponents keep the gym's scans).
+    gz_lidar: True
+    gz_lidar_rate: 40.0 # Hz
+    gz_lidar_height: 0.14 # m above the ground, over the car's own body (scaled with the vehicle)
+    # Ego front camera: /camera/image_raw and /camera/camera_info, frame <ego_namespace>/camera_optical
+    gz_camera: True
+    gz_camera_topic: 'camera'
+    gz_camera_width: 640
+    gz_camera_height: 360
+    gz_camera_fov: 62.4 # horizontal field of view, degrees
+    gz_camera_rate: 30.0 # Hz
+    gz_camera_xyz: [0.32, 0.0, 0.13] # m from base_link (rear axle on the ground), scaled with the vehicle
+
     # map parameters
     map_path: 'maps/levine'
     map_img_ext: '.png'
